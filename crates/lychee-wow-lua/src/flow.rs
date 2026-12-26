@@ -123,10 +123,16 @@ impl FlowReport {
 }
 
 const MAX_STEPS: usize = 240_000;
+const MAX_TOTAL_UNIT_STEPS: usize = 2_400_000;
+const MAX_DISPATCH_RUN_STEPS: usize = 60_000;
+const MAX_TOTAL_DISPATCH_STEPS: usize = 1_200_000;
 const MAX_CALL_DEPTH: usize = 24;
+const MAX_RECURSION: usize = 2;
 const MAX_CHAIN: usize = 32;
 const MAX_EVENT_RUNS: usize = 12;
+const MAX_OBJECT_IDS: usize = 16;
 const GLOBAL_TABLE: usize = 0;
+const SUMMARY_OBJECT: usize = 1;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum FieldKey {
@@ -151,12 +157,15 @@ const ACCESS_WHEN_FALSE: &[&str] = &["issecretvalue", "issecrettable", "hasanyse
 
 /// A single table or frame is the usual case. Joined references retain their
 /// numeric order because equal-severity findings keep their first evidence.
+/// Sets wider than `MAX_OBJECT_IDS` collapse to `Summary` so points-to operations
+/// stay O(1) instead of scanning the whole heap.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 enum ObjectIds {
     #[default]
     Empty,
     One(usize),
     Many(Rc<Vec<usize>>),
+    Summary,
 }
 
 impl std::ops::Deref for ObjectIds {
@@ -167,24 +176,37 @@ impl std::ops::Deref for ObjectIds {
             Self::Empty => &[],
             Self::One(id) => std::slice::from_ref(id),
             Self::Many(ids) => ids,
+            Self::Summary => &[SUMMARY_OBJECT],
         }
     }
 }
 
 impl ObjectIds {
+    fn is_summary(&self) -> bool {
+        matches!(self, Self::Summary)
+    }
+
     fn union(&mut self, other: &Self) {
-        if self.is_empty() {
-            self.clone_from(other);
+        if matches!(self, Self::Summary) || other.is_empty() || self == other {
             return;
         }
-        if other.is_empty() || self == other {
+        if matches!(other, Self::Summary) {
+            *self = Self::Summary;
+            return;
+        }
+        if self.is_empty() {
+            self.clone_from(other);
             return;
         }
         if let Self::Many(ids) = self
             && let Self::One(id) = other
         {
             if let Err(at) = ids.binary_search(id) {
-                Rc::make_mut(ids).insert(at, *id);
+                if ids.len() >= MAX_OBJECT_IDS {
+                    *self = Self::Summary;
+                } else {
+                    Rc::make_mut(ids).insert(at, *id);
+                }
             }
             return;
         }
@@ -192,7 +214,11 @@ impl ObjectIds {
         ids.extend_from_slice(other);
         ids.sort_unstable();
         ids.dedup();
-        *self = Self::Many(Rc::new(ids));
+        if ids.len() > MAX_OBJECT_IDS {
+            *self = Self::Summary;
+        } else {
+            *self = Self::Many(Rc::new(ids));
+        }
     }
 }
 
@@ -211,7 +237,7 @@ struct Abstract {
     guard_fact: Option<(String, Option<usize>, u64, u64, bool, bool)>,
     event_parameter: bool,
     protected: bool,
-    chain: Vec<FlowStep>,
+    chain: Option<Rc<Vec<FlowStep>>>,
     omitted_steps: usize,
 }
 
@@ -222,18 +248,34 @@ impl Abstract {
             .filter(|_| self.state == ValueState::Clean)
     }
 
-    fn step(mut self, location: &Location, detail: &str) -> Self {
-        if self.state != ValueState::Clean {
-            if self.chain.len() == MAX_CHAIN {
-                self.chain.remove(1);
+    fn chain_slice(&self) -> &[FlowStep] {
+        self.chain.as_deref().map_or(&[], Vec::as_slice)
+    }
+
+    fn step_with(mut self, location: &Location, detail: &str, track_unknown: bool) -> Self {
+        if self.state == ValueState::Secret || (track_unknown && self.state == ValueState::Unknown)
+        {
+            let chain = Rc::make_mut(self.chain.get_or_insert_with(|| Rc::new(Vec::new())));
+            if chain.len() == MAX_CHAIN {
+                chain.remove(1);
                 self.omitted_steps += 1;
             }
-            self.chain.push(FlowStep {
+            chain.push(FlowStep {
                 location: location.clone(),
                 detail: detail.into(),
             });
         }
         self
+    }
+
+    fn join_nil_changes(&self) -> bool {
+        self.truthy == Some(true)
+            || self.integer.is_some()
+            || self.callable.is_some()
+            || self.literal.is_some()
+            || self.native.is_some()
+            || self.guard_fact.is_some()
+            || self.event_parameter
     }
 
     fn join(mut self, other: Self) -> Self {
@@ -272,10 +314,10 @@ impl Abstract {
     }
 
     fn sole_object(&self) -> Option<usize> {
-        self.objects
-            .first()
-            .copied()
-            .filter(|_| self.objects.len() == 1)
+        match self.objects {
+            ObjectIds::One(id) => Some(id),
+            _ => None,
+        }
     }
 
     fn nil() -> Self {
@@ -296,11 +338,11 @@ impl Abstract {
     }
 
     /// A value derived from inputs: clean unless one of them is not.
-    fn derived(inputs: &[Self], location: &Location, detail: &str) -> Self {
+    fn derived(inputs: &[Self], location: &Location, detail: &str, track_unknown: bool) -> Self {
         inputs
             .iter()
             .fold(Self::default(), |value, input| value.join_state(input))
-            .step(location, detail)
+            .step_with(location, detail, track_unknown)
     }
 }
 
@@ -457,8 +499,43 @@ impl<K: Clone + Ord + Hash> Page<K> {
         }
     }
 
+    fn join_nil(page: &mut Rc<Self>) {
+        match &**page {
+            Self::Leaf(entries) => {
+                if !entries.values().any(Abstract::join_nil_changes) {
+                    return;
+                }
+                let Self::Leaf(entries) = Rc::make_mut(page) else {
+                    unreachable!()
+                };
+                for value in entries.values_mut() {
+                    if value.join_nil_changes() {
+                        *value = std::mem::take(value).join(Abstract::nil());
+                    }
+                }
+            }
+            Self::Branch(_) => {
+                let Self::Branch(children) = Rc::make_mut(page) else {
+                    unreachable!()
+                };
+                for child in children.iter_mut() {
+                    Self::join_nil(child);
+                }
+            }
+        }
+    }
+
     fn merge(left: &mut Rc<Self>, right: Rc<Self>, shift: u32) {
         if Rc::ptr_eq(left, &right) {
+            return;
+        }
+        if matches!(&*right, Self::Leaf(entries) if entries.is_empty()) {
+            Self::join_nil(left);
+            return;
+        }
+        if matches!(&**left, Self::Leaf(entries) if entries.is_empty()) {
+            *left = right;
+            Self::join_nil(left);
             return;
         }
         let left = Rc::make_mut(left);
@@ -485,125 +562,528 @@ impl<K: Clone + Ord + Hash> Page<K> {
     }
 }
 
+/// Persistent 16-way MSB radix trie keyed by `usize`.
+/// Writes copy only the O(log_16 N) path to the modified slot; merges and
+/// fixed-point comparisons skip unchanged subtrees in O(1) via `Rc::ptr_eq`.
+#[derive(Debug, Default, Clone)]
+enum RadixNode<V> {
+    #[default]
+    Empty,
+    Leaf(usize, V),
+    Branch(Box<[Rc<Self>; BUCKETS]>),
+}
+
+#[inline]
+fn radix_fits(key: usize, shift: u32) -> bool {
+    shift + BUCKET_BITS >= usize::BITS || (key >> (shift + BUCKET_BITS)) == 0
+}
+
+#[inline]
+fn radix_slot(key: usize, shift: u32) -> usize {
+    (key >> shift) & (BUCKETS - 1)
+}
+
+impl<V: Clone> RadixNode<V> {
+    fn empty_branch() -> Box<[Rc<Self>; BUCKETS]> {
+        let empty = Rc::new(Self::Empty);
+        Box::new(std::array::from_fn(|_| Rc::clone(&empty)))
+    }
+
+    fn get(&self, key: usize, mut shift: u32) -> Option<&V> {
+        let mut node = self;
+        loop {
+            match node {
+                Self::Empty => return None,
+                Self::Leaf(k, v) => return (*k == key).then_some(v),
+                Self::Branch(children) => {
+                    node = &children[radix_slot(key, shift)];
+                    shift = shift.saturating_sub(BUCKET_BITS);
+                }
+            }
+        }
+    }
+
+    fn remove(node: &mut Rc<Self>, key: usize, shift: u32) -> Option<V> {
+        match &**node {
+            Self::Empty => None,
+            Self::Leaf(k, _) if *k != key => None,
+            Self::Leaf(_, _) => {
+                let Self::Leaf(_, v) = std::mem::take(Rc::make_mut(node)) else {
+                    unreachable!()
+                };
+                Some(v)
+            }
+            Self::Branch(_) => {
+                let Self::Branch(children) = Rc::make_mut(node) else {
+                    unreachable!()
+                };
+                Self::remove(
+                    &mut children[radix_slot(key, shift)],
+                    key,
+                    shift.saturating_sub(BUCKET_BITS),
+                )
+            }
+        }
+    }
+
+    fn apply_one_sided(node: &mut Rc<Self>, one_sided: &impl Fn(&mut V)) {
+        match &**node {
+            Self::Empty => {}
+            Self::Leaf(_, _) => {
+                let Self::Leaf(_, v) = Rc::make_mut(node) else {
+                    unreachable!()
+                };
+                one_sided(v);
+            }
+            Self::Branch(_) => {
+                let Self::Branch(children) = Rc::make_mut(node) else {
+                    unreachable!()
+                };
+                for child in children.iter_mut() {
+                    Self::apply_one_sided(child, one_sided);
+                }
+            }
+        }
+    }
+
+    fn merge(
+        left: &mut Rc<Self>,
+        right: Rc<Self>,
+        shift: u32,
+        merge_val: &impl Fn(&mut V, V),
+        one_sided: &impl Fn(&mut V),
+    ) {
+        if Rc::ptr_eq(left, &right) {
+            return;
+        }
+        match (&**left, &*right) {
+            (Self::Empty, Self::Empty) => {}
+            (Self::Empty, _) => {
+                *left = right;
+                Self::apply_one_sided(left, one_sided);
+            }
+            (_, Self::Empty) => {
+                Self::apply_one_sided(left, one_sided);
+            }
+            (Self::Leaf(lk, _), Self::Leaf(rk, _)) if lk == rk => {
+                let Self::Leaf(_, lv) = Rc::make_mut(left) else {
+                    unreachable!()
+                };
+                let Self::Leaf(_, rv) = Rc::unwrap_or_clone(right) else {
+                    unreachable!()
+                };
+                merge_val(lv, rv);
+            }
+            (Self::Leaf(lk, _), Self::Leaf(rk, _)) => {
+                let (lk, rk) = (*lk, *rk);
+                let Self::Leaf(_, mut lv) = std::mem::take(Rc::make_mut(left)) else {
+                    unreachable!()
+                };
+                let Self::Leaf(_, mut rv) = Rc::unwrap_or_clone(right) else {
+                    unreachable!()
+                };
+                let mut children = Self::empty_branch();
+                let ls = radix_slot(lk, shift);
+                let rs = radix_slot(rk, shift);
+                if ls == rs {
+                    children[ls] = Rc::new(Self::Leaf(lk, lv));
+                    Self::merge(
+                        &mut children[ls],
+                        Rc::new(Self::Leaf(rk, rv)),
+                        shift.saturating_sub(BUCKET_BITS),
+                        merge_val,
+                        one_sided,
+                    );
+                } else {
+                    one_sided(&mut lv);
+                    one_sided(&mut rv);
+                    children[ls] = Rc::new(Self::Leaf(lk, lv));
+                    children[rs] = Rc::new(Self::Leaf(rk, rv));
+                }
+                *Rc::make_mut(left) = Self::Branch(children);
+            }
+            (Self::Branch(_), Self::Branch(_)) => {
+                let Self::Branch(la) = Rc::make_mut(left) else {
+                    unreachable!()
+                };
+                let Self::Branch(rb) = Rc::unwrap_or_clone(right) else {
+                    unreachable!()
+                };
+                for (a, b) in la.iter_mut().zip(*rb) {
+                    Self::merge(
+                        a,
+                        b,
+                        shift.saturating_sub(BUCKET_BITS),
+                        merge_val,
+                        one_sided,
+                    );
+                }
+            }
+            (Self::Branch(_), Self::Leaf(rk, _)) => {
+                let target = radix_slot(*rk, shift);
+                let Self::Branch(la) = Rc::make_mut(left) else {
+                    unreachable!()
+                };
+                for (i, child) in la.iter_mut().enumerate() {
+                    if i == target {
+                        Self::merge(
+                            child,
+                            Rc::clone(&right),
+                            shift.saturating_sub(BUCKET_BITS),
+                            merge_val,
+                            one_sided,
+                        );
+                    } else {
+                        Self::apply_one_sided(child, one_sided);
+                    }
+                }
+            }
+            (Self::Leaf(lk, _), Self::Branch(_)) => {
+                let target = radix_slot(*lk, shift);
+                let left_leaf = Rc::clone(left);
+                let Self::Branch(mut rb) = Rc::unwrap_or_clone(right) else {
+                    unreachable!()
+                };
+                for (i, child) in rb.iter_mut().enumerate() {
+                    if i == target {
+                        let mut slot = Rc::clone(&left_leaf);
+                        let right_child = std::mem::replace(child, Rc::new(Self::Empty));
+                        Self::merge(
+                            &mut slot,
+                            right_child,
+                            shift.saturating_sub(BUCKET_BITS),
+                            merge_val,
+                            one_sided,
+                        );
+                        *child = slot;
+                    } else {
+                        Self::apply_one_sided(child, one_sided);
+                    }
+                }
+                *Rc::make_mut(left) = Self::Branch(rb);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RadixMap<V> {
+    root: Rc<RadixNode<V>>,
+    shift: u32,
+}
+
+impl<V> Default for RadixMap<V> {
+    fn default() -> Self {
+        Self {
+            root: Rc::new(RadixNode::Empty),
+            shift: 0,
+        }
+    }
+}
+
+impl<V: Clone> RadixMap<V> {
+    fn ptr_eq(&self, other: &Self) -> bool {
+        self.shift == other.shift && Rc::ptr_eq(&self.root, &other.root)
+    }
+
+    fn grow_once(&mut self) {
+        if matches!(*self.root, RadixNode::Branch(_)) {
+            let mut children = RadixNode::empty_branch();
+            children[0] = Rc::clone(&self.root);
+            self.root = Rc::new(RadixNode::Branch(children));
+        }
+        self.shift += BUCKET_BITS;
+    }
+
+    fn ensure_fits(&mut self, key: usize) {
+        if matches!(*self.root, RadixNode::Empty) {
+            let mut shift = 0;
+            while !radix_fits(key, shift) {
+                shift += BUCKET_BITS;
+            }
+            self.shift = shift;
+            return;
+        }
+        while !radix_fits(key, self.shift) {
+            self.grow_once();
+        }
+    }
+
+    fn get(&self, key: usize) -> Option<&V> {
+        if !radix_fits(key, self.shift) {
+            return None;
+        }
+        self.root.get(key, self.shift)
+    }
+
+    fn insert(&mut self, key: usize, value: V) {
+        self.ensure_fits(key);
+        fn insert_node<V: Clone>(node: &mut Rc<RadixNode<V>>, key: usize, value: V, shift: u32) {
+            match Rc::make_mut(node) {
+                RadixNode::Empty => *Rc::make_mut(node) = RadixNode::Leaf(key, value),
+                RadixNode::Leaf(existing_k, existing_v) if *existing_k == key => {
+                    *existing_v = value;
+                }
+                leaf @ RadixNode::Leaf(_, _) => {
+                    let RadixNode::Leaf(old_k, old_v) = std::mem::take(leaf) else {
+                        unreachable!()
+                    };
+                    let mut children = RadixNode::empty_branch();
+                    children[radix_slot(old_k, shift)] = Rc::new(RadixNode::Leaf(old_k, old_v));
+                    *leaf = RadixNode::Branch(children);
+                    let RadixNode::Branch(children) = leaf else {
+                        unreachable!()
+                    };
+                    insert_node(
+                        &mut children[radix_slot(key, shift)],
+                        key,
+                        value,
+                        shift.saturating_sub(BUCKET_BITS),
+                    );
+                }
+                RadixNode::Branch(children) => {
+                    insert_node(
+                        &mut children[radix_slot(key, shift)],
+                        key,
+                        value,
+                        shift.saturating_sub(BUCKET_BITS),
+                    );
+                }
+            }
+        }
+        insert_node(&mut self.root, key, value, self.shift);
+    }
+
+    fn modify_or_insert(
+        &mut self,
+        key: usize,
+        default: impl FnOnce() -> V,
+        update: impl FnOnce(&mut V),
+    ) {
+        self.ensure_fits(key);
+        let mut default = Some(default);
+        let mut update = Some(update);
+        fn walk<V: Clone, D: FnOnce() -> V, U: FnOnce(&mut V)>(
+            node: &mut Rc<RadixNode<V>>,
+            key: usize,
+            shift: u32,
+            default: &mut Option<D>,
+            update: &mut Option<U>,
+        ) {
+            match Rc::make_mut(node) {
+                RadixNode::Empty => {
+                    let mut val = (default.take().unwrap())();
+                    (update.take().unwrap())(&mut val);
+                    *Rc::make_mut(node) = RadixNode::Leaf(key, val);
+                }
+                RadixNode::Leaf(existing_k, existing_v) if *existing_k == key => {
+                    (update.take().unwrap())(existing_v);
+                }
+                leaf @ RadixNode::Leaf(_, _) => {
+                    let RadixNode::Leaf(old_k, old_v) = std::mem::take(leaf) else {
+                        unreachable!()
+                    };
+                    let mut children = RadixNode::empty_branch();
+                    children[radix_slot(old_k, shift)] = Rc::new(RadixNode::Leaf(old_k, old_v));
+                    *leaf = RadixNode::Branch(children);
+                    let RadixNode::Branch(children) = leaf else {
+                        unreachable!()
+                    };
+                    walk(
+                        &mut children[radix_slot(key, shift)],
+                        key,
+                        shift.saturating_sub(BUCKET_BITS),
+                        default,
+                        update,
+                    );
+                }
+                RadixNode::Branch(children) => {
+                    walk(
+                        &mut children[radix_slot(key, shift)],
+                        key,
+                        shift.saturating_sub(BUCKET_BITS),
+                        default,
+                        update,
+                    );
+                }
+            }
+        }
+        walk(&mut self.root, key, self.shift, &mut default, &mut update);
+    }
+
+    fn remove(&mut self, key: usize) -> Option<V> {
+        if !radix_fits(key, self.shift) {
+            return None;
+        }
+        RadixNode::remove(&mut self.root, key, self.shift)
+    }
+
+    fn merge(
+        &mut self,
+        mut other: Self,
+        merge_val: impl Fn(&mut V, V),
+        one_sided: impl Fn(&mut V),
+    ) {
+        if self.ptr_eq(&other) {
+            return;
+        }
+        if matches!(*self.root, RadixNode::Empty) {
+            *self = other;
+            RadixNode::apply_one_sided(&mut self.root, &one_sided);
+            return;
+        }
+        if matches!(*other.root, RadixNode::Empty) {
+            RadixNode::apply_one_sided(&mut self.root, &one_sided);
+            return;
+        }
+        while self.shift < other.shift {
+            self.grow_once();
+        }
+        while other.shift < self.shift {
+            other.grow_once();
+        }
+        RadixNode::merge(
+            &mut self.root,
+            other.root,
+            self.shift,
+            &merge_val,
+            &one_sided,
+        );
+    }
+
+    fn same_through(
+        &self,
+        other: &Self,
+        max_key: usize,
+        same_val: impl Fn(usize, Option<&V>, &V) -> bool,
+    ) -> bool {
+        if self.ptr_eq(other) {
+            return true;
+        }
+        // Align a cursor in `self` with `other` when shifts match so unchanged
+        // subtrees short-circuit in O(1).
+        fn walk<V: Clone>(
+            old_map: &RadixMap<V>,
+            old_node: Option<&Rc<RadixNode<V>>>,
+            new_node: &Rc<RadixNode<V>>,
+            base: usize,
+            shift: u32,
+            max_key: usize,
+            same_val: &impl Fn(usize, Option<&V>, &V) -> bool,
+        ) -> bool {
+            if base > max_key {
+                return true;
+            }
+            let old_node =
+                old_node.or_else(|| (base == 0 && shift == old_map.shift).then_some(&old_map.root));
+            if old_node.is_some_and(|old| Rc::ptr_eq(old, new_node)) {
+                return true;
+            }
+            match &**new_node {
+                RadixNode::Empty => true,
+                RadixNode::Leaf(k, v) => *k > max_key || same_val(*k, old_map.get(*k), v),
+                RadixNode::Branch(new_children) => {
+                    let old_children = old_node.and_then(|old| match &**old {
+                        RadixNode::Branch(c) => Some(c),
+                        _ => None,
+                    });
+                    for (i, child) in new_children.iter().enumerate() {
+                        let child_base = base + (i << shift);
+                        if child_base > max_key {
+                            break;
+                        }
+                        if !walk(
+                            old_map,
+                            old_children.map(|c| &c[i]),
+                            child,
+                            child_base,
+                            shift.saturating_sub(BUCKET_BITS),
+                            max_key,
+                            same_val,
+                        ) {
+                            return false;
+                        }
+                    }
+                    true
+                }
+            }
+        }
+        walk(self, None, &other.root, 0, other.shift, max_key, &same_val)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct Heap<K, const WIDTH: usize = OBJECTS_PER_PAGE> {
-    pages: Rc<BTreeMap<usize, Rc<Page<K>>>>,
-    // A callback usually writes only one or two cells before its state rejoins its caller.
-    edits: Option<BTreeMap<(usize, K), Option<Abstract>>>,
+    pages: RadixMap<Rc<Page<K>>>,
 }
 
 impl<K: Ord + Clone + Hash, const WIDTH: usize> Heap<K, WIDTH> {
+    fn ptr_eq(&self, other: &Self) -> bool {
+        self.pages.ptr_eq(&other.pages)
+    }
+
     fn get(&self, key: (usize, K)) -> Option<&Abstract> {
-        if let Some(value) = self.edits.as_ref().and_then(|edits| edits.get(&key)) {
-            return value.as_ref();
-        }
         let (id, key) = key;
-        self.pages.get(&(id / WIDTH))?.get(&(id % WIDTH, key))
+        self.pages.get(id / WIDTH)?.get(&(id % WIDTH, key))
     }
+
     fn insert(&mut self, key: (usize, K), value: Abstract) {
-        if let Some(edits) = &mut self.edits {
-            edits.insert(key, Some(value));
-            if edits.len() > MAX_LEAF_ENTRIES {
-                self.materialize();
-            }
-            return;
-        }
         let (id, key) = key;
-        let page = Rc::make_mut(&mut self.pages).entry(id / WIDTH).or_default();
-        let key = (id % WIDTH, key);
-        let hash = if matches!(**page, Page::Branch(_)) {
-            key_hash(&key)
-        } else {
-            0
-        };
-        Rc::make_mut(page).insert(key, value, hash, 0);
+        let sub_key = (id % WIDTH, key);
+        self.pages
+            .modify_or_insert(id / WIDTH, Rc::default, |page| {
+                let hash = if matches!(**page, Page::Branch(_)) {
+                    key_hash(&sub_key)
+                } else {
+                    0
+                };
+                Rc::make_mut(page).insert(sub_key, value, hash, 0);
+            });
     }
+
+    fn insert_page(&mut self, page_id: usize, page: Rc<Page<K>>) {
+        self.pages.insert(page_id, page);
+    }
+
     fn remove(&mut self, key: (usize, K)) -> Option<Abstract> {
-        if self.edits.is_some() {
-            let previous = self.get(key.clone()).cloned()?;
-            if let Some(edits) = &mut self.edits {
-                edits.insert(key, None);
-            }
-            return Some(previous);
-        }
         let (id, key) = key;
-        let page = Rc::make_mut(&mut self.pages).get_mut(&(id / WIDTH))?;
-        let key = (id % WIDTH, key);
-        Rc::make_mut(page).remove(&key, key_hash(&key))
-    }
-    fn materialize(&mut self) {
-        for (key, value) in self.edits.take().into_iter().flatten() {
-            match value {
-                Some(value) => self.insert(key, value),
-                None => {
-                    self.remove(key);
-                }
-            }
-        }
+        let sub_key = (id % WIDTH, key);
+        let page_id = id / WIDTH;
+        self.pages.get(page_id)?.get(&sub_key)?;
+        let mut removed = None;
+        self.pages.modify_or_insert(page_id, Rc::default, |page| {
+            let hash = key_hash(&sub_key);
+            removed = Rc::make_mut(page).remove(&sub_key, hash);
+        });
+        removed
     }
 
     fn same_through(&self, other: &Self, max_id: usize) -> bool {
-        if self.edits.is_some() || other.edits.is_some() {
-            let (mut a, mut b) = (self.clone(), other.clone());
-            a.materialize();
-            b.materialize();
-            return a.same_through(&b, max_id);
-        }
-        // The joined heap contains every old entry. Ignore callback-private allocations.
-        other.pages.range(..=max_id / WIDTH).all(|(id, page)| {
-            let previous = self.pages.get(id);
-            Page::changed_leaves(page, previous, &mut |entries| {
-                entries
-                    .iter()
-                    .take_while(|((object, _), _)| *object <= max_id - id * WIDTH)
-                    .all(|(key, value)| previous.and_then(|p| p.get(key)) == Some(value))
+        let max_page = max_id / WIDTH;
+        self.pages
+            .same_through(&other.pages, max_page, |page_id, previous, page| {
+                let limit = max_id - page_id * WIDTH;
+                Page::changed_leaves(page, previous, &mut |entries| {
+                    entries
+                        .iter()
+                        .take_while(|((object, _), _)| *object <= limit)
+                        .all(|(key, value)| previous.and_then(|p| p.get(key)) == Some(value))
+                })
             })
-        })
     }
 
-    fn merge(&mut self, mut other: Self) {
-        if Rc::ptr_eq(&self.pages, &other.pages) {
-            if self.edits.is_some() || other.edits.is_some() {
-                let keys: BTreeSet<_> = self
-                    .edits
-                    .iter()
-                    .chain(&other.edits)
-                    .flat_map(|edits| edits.keys().cloned())
-                    .collect();
-                for key in keys {
-                    let (a, b) = (self.get(key.clone()), other.get(key.clone()));
-                    if a == b {
-                        continue;
-                    }
-                    let value = match (a, b) {
-                        (Some(a), Some(b)) => a.clone().join(b.clone()),
-                        (Some(v), None) | (None, Some(v)) => v.clone().join(Abstract::nil()),
-                        (None, None) => continue,
-                    };
-                    if Some(&value) != a {
-                        self.insert(key, value);
-                    }
-                }
-            }
-            return;
-        }
-        self.materialize();
-        other.materialize();
-        let pages = Rc::make_mut(&mut self.pages);
-        for (id, left) in pages.iter_mut() {
-            if !other.pages.contains_key(id) {
-                Page::merge(left, Rc::default(), 0);
-            }
-        }
-        for (id, right) in Rc::unwrap_or_clone(other.pages) {
-            Page::merge(pages.entry(id).or_default(), right, 0);
-        }
+    fn merge(&mut self, other: Self) {
+        self.pages.merge(
+            other.pages,
+            |left, right| Page::merge(left, right, 0),
+            |left| Page::join_nil(left),
+        );
     }
 }
 impl Heap<FieldKey, 1> {
     fn object_fields(&self, id: usize) -> impl Iterator<Item = (&(usize, FieldKey), &Abstract)> {
         let mut fields = Vec::new();
-        if let Some(page) = self.pages.get(&id) {
+        if let Some(page) = self.pages.get(id) {
             Page::changed_leaves(page, None, &mut |entries| {
                 fields.extend(entries);
                 true
@@ -612,16 +1092,6 @@ impl Heap<FieldKey, 1> {
                 // Abstract::join keeps the first evidence chain when states tie.
                 fields.sort_unstable_by_key(|&(key, _)| key);
             }
-        }
-        if let Some(edits) = &self.edits {
-            fields.retain(|((_, key), _)| !edits.contains_key(&(id, key.clone())));
-            fields.extend(
-                edits
-                    .range((id, FieldKey::Any)..)
-                    .take_while(|((owner, _), _)| *owner == id)
-                    .filter_map(|(key, value)| value.as_ref().map(|v| (key, v))),
-            );
-            fields.sort_unstable_by(|(a, _), (b, _)| a.1.cmp(&b.1));
         }
         fields.into_iter()
     }
@@ -632,7 +1102,7 @@ struct State {
     scopes: Scopes,
     locals: Heap<()>,
     fields: Heap<FieldKey, 1>,
-    opaque_objects: BTreeMap<usize, Abstract>,
+    opaque_objects: RadixMap<Abstract>,
     varargs: Vec<Abstract>,
     combat_possible: bool,
     active_guard_facts: bool,
@@ -724,7 +1194,7 @@ impl State {
         };
         values
             .into_iter()
-            .chain(self.opaque_objects.get(&id).cloned())
+            .chain(self.opaque_objects.get(id).cloned())
             .reduce(Abstract::join)
     }
 
@@ -797,7 +1267,7 @@ impl State {
             .object_fields(id)
             .filter(|((_, key), _)| !matches!(key, FieldKey::Name(_)))
             .map(|(_, value)| value)
-            .chain(self.opaque_objects.get(&id))
+            .chain(self.opaque_objects.get(id))
             .cloned()
             .reduce(Abstract::join)?;
         // Each integer lookup joins its slot with ArrayElement, including new indices.
@@ -837,10 +1307,25 @@ impl State {
         }
     }
 
+    fn same_ptr(&self, other: &Self) -> bool {
+        self.combat_possible == other.combat_possible
+            && self.locals.ptr_eq(&other.locals)
+            && self.fields.ptr_eq(&other.fields)
+            && self.opaque_objects.ptr_eq(&other.opaque_objects)
+    }
+
     fn join(mut self, other: Self) -> Self {
         self.locals.merge(other.locals);
         self.fields.merge(other.fields);
-        merge_values_map(&mut self.opaque_objects, other.opaque_objects);
+        self.opaque_objects.merge(
+            other.opaque_objects,
+            |left, right| *left = std::mem::take(left).join(right),
+            |left| {
+                if left.join_nil_changes() {
+                    *left = std::mem::take(left).join(Abstract::nil());
+                }
+            },
+        );
         self.combat_possible |= other.combat_possible;
         self.active_guard_facts |= other.active_guard_facts;
         if self.active_guard_facts {
@@ -880,10 +1365,10 @@ impl State {
     fn declassify(&mut self, id: usize) {
         if self
             .opaque_objects
-            .get(&id)
+            .get(id)
             .is_some_and(|v| v.state == ValueState::Secret)
         {
-            self.opaque_objects.remove(&id);
+            self.opaque_objects.remove(id);
         }
     }
 }
@@ -1054,7 +1539,7 @@ impl LiteralTable {
             steps += 1;
         }
         Some(Self {
-            fields: fields.pages.get(&0)?.clone(),
+            fields: fields.pages.get(0)?.clone(),
             steps,
         })
     }
@@ -1207,7 +1692,7 @@ impl SimpleStatement {
     fn run(&self, vm: &mut Interpreter<'_>, state: &mut State) -> bool {
         match self {
             Self::Arithmetic { dest, source } => {
-                if vm.steps + 3 > MAX_STEPS {
+                if vm.remaining_steps() < 3 {
                     return false;
                 }
                 let Some(cell) = state.binding(source) else {
@@ -1220,7 +1705,7 @@ impl SimpleStatement {
                 {
                     return false;
                 }
-                vm.steps += 3;
+                vm.consume_steps(3);
                 state.assign(dest.clone(), Abstract::default());
             }
             Self::Method {
@@ -1230,7 +1715,7 @@ impl SimpleStatement {
                 offset,
             } => {
                 let cost = args.len() + 2;
-                if cost > MAX_STEPS - vm.steps {
+                if cost > vm.remaining_steps() {
                     return false;
                 }
                 let Some(owner) = state.read(receiver) else {
@@ -1239,7 +1724,7 @@ impl SimpleStatement {
                 if state.field(&owner, &name.as_str().into()).is_some() {
                     return false;
                 }
-                vm.steps += cost;
+                vm.consume_steps(cost);
                 let unit = &vm.units[vm.unit];
                 let loc = source_location(
                     &unit.path,
@@ -1390,7 +1875,12 @@ pub fn analyze_flow_with(
     let mut namespaces = BTreeMap::new();
     let mut xml_objects = analysis.frame_environment(&options.frames, &mut state);
     for (index, unit) in units.iter().enumerate() {
+        if analysis.total_steps >= analysis.total_step_limit {
+            analysis.limited = true;
+            break;
+        }
         analysis.steps = 0;
+        analysis.step_limit = MAX_STEPS;
         analysis.unit = index;
         state.scopes = Scopes::default();
         state.scopes.push();
@@ -1461,7 +1951,7 @@ pub fn analyze_flow_with(
         analysis.block(&block, &mut state).finish(&mut state);
     }
     analysis.collect_deferred_registrations(&state);
-    analysis.dispatch(&mut state, 0);
+    analysis.dispatch(&mut state);
     FlowReport {
         findings: analysis.findings.into_values().collect(),
         limited: analysis.limited,
@@ -1477,7 +1967,6 @@ struct Handler {
 
 type FindingKey = (FindingKind, Location, String, ValueState);
 
-#[derive(Default)]
 struct Interpreter<'a> {
     units: &'a [LuaUnit],
     programs: &'a [Rc<Program>],
@@ -1496,11 +1985,58 @@ struct Interpreter<'a> {
     unresolved_frames: BTreeMap<(usize, String), usize>,
     findings: BTreeMap<FindingKey, FlowFinding>,
     count_only: Option<BTreeSet<FindingKey>>,
+    call_stack: Vec<usize>,
+    in_dispatch: bool,
+    dispatch_sites: BTreeMap<(usize, usize, usize, usize), usize>,
+    dispatch_site_ordinals: BTreeMap<(usize, usize, usize), usize>,
+    dispatch_closures: BTreeMap<(usize, usize, usize), usize>,
+    dispatch_closure_ordinals: BTreeMap<(usize, usize), usize>,
     unit: usize,
     steps: usize,
+    step_limit: usize,
+    total_steps: usize,
+    total_step_limit: usize,
     depth: usize,
     next_object: usize,
     limited: bool,
+}
+
+impl Default for Interpreter<'_> {
+    fn default() -> Self {
+        Self {
+            units: &[],
+            programs: &[],
+            calls: BTreeMap::new(),
+            events: BTreeMap::new(),
+            structs: BTreeMap::new(),
+            object_types: BTreeSet::new(),
+            protected_templates: BTreeSet::new(),
+            methods: BTreeMap::new(),
+            objects: BTreeMap::new(),
+            aspects: BTreeMap::new(),
+            functions: Vec::new(),
+            registrations: BTreeMap::new(),
+            dynamic_registrations: BTreeSet::new(),
+            handlers: Vec::new(),
+            unresolved_frames: BTreeMap::new(),
+            findings: BTreeMap::new(),
+            count_only: None,
+            call_stack: Vec::new(),
+            in_dispatch: false,
+            dispatch_sites: BTreeMap::new(),
+            dispatch_site_ordinals: BTreeMap::new(),
+            dispatch_closures: BTreeMap::new(),
+            dispatch_closure_ordinals: BTreeMap::new(),
+            unit: 0,
+            steps: 0,
+            step_limit: MAX_STEPS,
+            total_steps: 0,
+            total_step_limit: MAX_TOTAL_UNIT_STEPS,
+            depth: 0,
+            next_object: SUMMARY_OBJECT,
+            limited: false,
+        }
+    }
 }
 
 enum Test {
@@ -1623,18 +2159,38 @@ impl Interpreter<'_> {
         }
     }
 
-    fn dispatch(&mut self, shared: &mut State, depth: usize) {
-        let share_step_budget = depth > 0;
-        let handlers = std::mem::take(&mut self.handlers);
+    fn dispatch(&mut self, shared: &mut State) {
+        self.in_dispatch = true;
+        self.total_steps = 0;
+        self.total_step_limit = MAX_TOTAL_DISPATCH_STEPS;
+        let mut handlers = std::mem::take(&mut self.handlers);
+        let mut seen_handlers: BTreeSet<(Option<usize>, usize, bool)> = handlers
+            .iter()
+            .map(|h| (h.receiver, h.id, h.event))
+            .collect();
         let captured_cells = self.next_object;
         for pass in 0..MAX_EVENT_RUNS {
             let before = shared.clone();
             let existing_objects = self.next_object;
-            for handler in &handlers {
-                if depth >= MAX_CALL_DEPTH || (share_step_budget && self.steps >= MAX_STEPS) {
+            let regs_before = self
+                .registrations
+                .values()
+                .map(BTreeSet::len)
+                .sum::<usize>()
+                + self.dynamic_registrations.len();
+            let mut new_handlers_added = false;
+            let mut index = 0;
+            while index < handlers.len() {
+                if self.total_steps >= self.total_step_limit {
                     self.limited = true;
                     break;
                 }
+                let handler = Handler {
+                    receiver: handlers[index].receiver,
+                    id: handlers[index].id,
+                    event: handlers[index].event,
+                };
+                index += 1;
                 let location = self.functions[handler.id].location.clone();
                 let events: Vec<_> = handler
                     .receiver
@@ -1650,12 +2206,15 @@ impl Interpreter<'_> {
                         .is_some_and(|receiver| self.dynamic_registrations.contains(&receiver));
                 let runs = self.plan_event_runs(events, dynamic);
                 for run in runs {
-                    if !share_step_budget {
-                        self.steps = 0;
+                    if self.total_steps >= self.total_step_limit {
+                        self.limited = true;
+                        break;
                     }
+                    self.steps = 0;
+                    self.step_limit = MAX_DISPATCH_RUN_STEPS;
+                    self.dispatch_site_ordinals.clear();
+                    self.dispatch_closure_ordinals.clear();
                     let mut detached = shared.clone();
-                    detached.fields.edits.get_or_insert_with(BTreeMap::new);
-                    detached.locals.edits.get_or_insert_with(BTreeMap::new);
                     detached.combat_possible =
                         !matches!(run.as_slice(), [event] if event == "PLAYER_REGEN_ENABLED");
                     let mut args: Vec<Abstract> = handler
@@ -1686,23 +2245,44 @@ impl Interpreter<'_> {
                         args.extend(payload);
                     }
                     self.run_function(handler.id, args, &location, &mut detached);
-                    if !self.handlers.is_empty() {
-                        self.dispatch(&mut detached, depth + 1);
-                    }
                     *shared = std::mem::take(shared).join(detached);
+                    for queued in std::mem::take(&mut self.handlers) {
+                        if seen_handlers.insert((queued.receiver, queued.id, queued.event)) {
+                            handlers.push(queued);
+                            new_handlers_added = true;
+                        }
+                    }
                 }
             }
-            if before.opaque_objects == shared.opaque_objects
+            if self.total_steps >= self.total_step_limit {
+                self.limited = true;
+                break;
+            }
+            let regs_after = self
+                .registrations
+                .values()
+                .map(BTreeSet::len)
+                .sum::<usize>()
+                + self.dynamic_registrations.len();
+            let opaque_unchanged = before.opaque_objects.same_through(
+                &shared.opaque_objects,
+                existing_objects,
+                |_, old, new| old == Some(new),
+            );
+            if !new_handlers_added
+                && regs_after == regs_before
+                && opaque_unchanged
                 && before.locals.same_through(&shared.locals, captured_cells)
                 && before.fields.same_through(&shared.fields, existing_objects)
             {
                 break;
             }
-            if pass + 1 == MAX_EVENT_RUNS || (share_step_budget && self.steps >= MAX_STEPS) {
+            if pass + 1 == MAX_EVENT_RUNS {
                 self.limited = true;
                 break;
             }
         }
+        self.in_dispatch = false;
     }
 
     fn plan_event_runs(&mut self, events: Vec<String>, dynamic: bool) -> Vec<Vec<String>> {
@@ -1811,9 +2391,53 @@ impl Interpreter<'_> {
         self.next_object
     }
 
-    fn widget_object(&mut self, info: ObjectInfo) -> Abstract {
+    fn site_object(&mut self, offset: usize, tag: usize) -> usize {
+        if !self.in_dispatch {
+            return self.object();
+        }
+        const MAX_SITE_ORDINALS: usize = 16;
+        let ord_entry = self
+            .dispatch_site_ordinals
+            .entry((self.unit, offset, tag))
+            .or_insert(0);
+        let ordinal = (*ord_entry).min(MAX_SITE_ORDINALS);
+        *ord_entry = ord_entry.saturating_add(1);
+        let key = (self.unit, offset, tag, ordinal);
+        if let Some(&id) = self.dispatch_sites.get(&key) {
+            return id;
+        }
         let id = self.object();
-        self.objects.insert(id, info);
+        self.dispatch_sites.insert(key, id);
+        id
+    }
+
+    fn track_unknown_chains(&self) -> bool {
+        self.count_only.is_none()
+    }
+
+    fn remaining_steps(&self) -> usize {
+        self.step_limit
+            .saturating_sub(self.steps)
+            .min(self.total_step_limit.saturating_sub(self.total_steps))
+    }
+
+    fn consume_steps(&mut self, count: usize) {
+        self.steps += count;
+        self.total_steps += count;
+    }
+
+    fn step_value(&self, value: Abstract, location: &Location, detail: &str) -> Abstract {
+        value.step_with(location, detail, self.track_unknown_chains())
+    }
+
+    fn derived_value(&self, inputs: &[Abstract], location: &Location, detail: &str) -> Abstract {
+        Abstract::derived(inputs, location, detail, self.track_unknown_chains())
+    }
+
+    fn site_widget_object(&mut self, offset: usize, info: ObjectInfo) -> Abstract {
+        let tag = usize::from(info.protected) | 0x2000_0000;
+        let id = self.site_object(offset, tag);
+        self.objects.entry(id).or_insert(info);
         self.object_value(id)
     }
 
@@ -1833,7 +2457,7 @@ impl Interpreter<'_> {
             unknown.insert(key);
             return;
         }
-        let mut chain = value.chain.clone();
+        let mut chain = value.chain_slice().to_vec();
         let sink = FlowStep {
             location: location.clone(),
             detail: subject.into(),
@@ -1860,21 +2484,25 @@ impl Interpreter<'_> {
     }
 
     fn boundary(&mut self, location: &Location, detail: &str) -> Abstract {
-        let value = Abstract {
-            state: ValueState::Unknown,
-            ..Abstract::default()
-        }
-        .step(location, detail);
+        let value = self.step_value(
+            Abstract {
+                state: ValueState::Unknown,
+                ..Abstract::default()
+            },
+            location,
+            detail,
+        );
         self.finding(location, FindingKind::Boundary, detail, &value);
         value
     }
 
     fn tick(&mut self, node: &impl LuaAstNode) -> bool {
         self.steps += 1;
-        if self.steps <= MAX_STEPS {
+        self.total_steps += 1;
+        if self.steps <= self.step_limit && self.total_steps <= self.total_step_limit {
             return true;
         }
-        if self.steps == MAX_STEPS + 1 {
+        if self.steps == self.step_limit + 1 || self.total_steps == self.total_step_limit + 1 {
             self.boundary(&self.location(node), "flow step limit");
         }
         self.limited = true;
@@ -1930,9 +2558,9 @@ impl Interpreter<'_> {
                 .is_some_and(|op| op.run(self, state))
             {
                 // Each following arithmetic statement consumes one statement and three expressions.
-                let skipped = (instruction.repeat - 1).min((MAX_STEPS - self.steps) / 4);
+                let skipped = (instruction.repeat - 1).min(self.remaining_steps() / 4);
                 cursor += skipped;
-                self.steps += 4 * skipped;
+                self.consume_steps(4 * skipped);
                 continue;
             }
             let location = self.location(stat);
@@ -1960,9 +2588,11 @@ impl Interpreter<'_> {
                 let mut values = self.values(&local.get_value_exprs().collect::<Vec<_>>(), state);
                 adjust_values(&mut values, names.len());
                 for (name, value) in names.into_iter().zip(values) {
+                    let offset = u32::from(name.get_range().start()) as usize;
                     let name = name.get_text();
-                    let value = value.step(location, &format!("assign {name}"));
-                    state.local(self.object(), name.into(), value);
+                    let value = self.step_value(value, location, &format!("assign {name}"));
+                    let id = self.site_object(offset, self.depth | 0x4000_0000);
+                    state.local(id, name.into(), value);
                 }
             }
             LuaStat::AssignStat(assign) => {
@@ -1985,8 +2615,10 @@ impl Interpreter<'_> {
                     function.get_local_name().and_then(|n| n.get_name_token()),
                     function.get_closure(),
                 ) {
+                    let offset = u32::from(name.get_range().start()) as usize;
                     let name = name.get_text();
-                    state.local(self.object(), name.into(), Abstract::default());
+                    let id = self.site_object(offset, self.depth | 0x4000_0000);
+                    state.local(id, name.into(), Abstract::default());
                     let value = self.function(closure, state, false);
                     state.assign(name.into(), value);
                 }
@@ -2010,7 +2642,7 @@ impl Interpreter<'_> {
                 let values = self
                     .values(&stat.get_expr_list().collect::<Vec<_>>(), state)
                     .into_iter()
-                    .map(|v| v.step(location, "return"))
+                    .map(|v| self.step_value(v, location, "return"))
                     .collect();
                 return Control {
                     continues: false,
@@ -2100,16 +2732,20 @@ impl Interpreter<'_> {
             }
             _ => {
                 let values = self.values(exprs, state);
-                return Abstract::derived(&values, location, "iterate");
+                return self.derived_value(&values, location, "iterate");
             }
         };
         if iterated.objects.is_empty() {
-            return iterated.step(location, "iterate");
+            return self.step_value(iterated, location, "iterate");
         };
-        state
-            .field(&iterated, &FieldKey::Any)
-            .unwrap_or_default()
-            .step(location, "iterate")
+        let field = state.field(&iterated, &FieldKey::Any).unwrap_or_default();
+        if iterated.objects.is_summary() {
+            self.limited = true;
+            return field
+                .join(self.boundary(location, "aliased object set"))
+                .join_state(&iterated);
+        }
+        self.step_value(field, location, "iterate")
     }
 
     fn branches(
@@ -2155,10 +2791,12 @@ impl Interpreter<'_> {
         let mut exits = Control::default();
         let mut after_loop = None;
         let mut iteration = state.clone();
+        let loop_offset = block.as_ref().map_or(0, syntax::start);
         for pass in 0..2 {
             iteration.scopes.push();
-            for (name, value) in &bindings {
-                iteration.local(self.object(), name.clone(), value.clone());
+            for (bi, (name, value)) in bindings.iter().enumerate() {
+                let id = self.site_object(loop_offset.wrapping_add(bi), self.depth | 0x6000_0000);
+                iteration.local(id, name.clone(), value.clone());
             }
             if !repeat {
                 let enter = condition
@@ -2173,9 +2811,13 @@ impl Interpreter<'_> {
                     break;
                 }
             }
+            let before_body = (pass == 0).then(|| iteration.clone());
             let mut result = block
                 .as_ref()
                 .map_or_else(Control::next, |b| self.block(b, &mut iteration));
+            let body_unchanged = before_body
+                .as_ref()
+                .is_some_and(|before| iteration.same_ptr(before));
             let continues = result.continues;
             let until = if repeat && continues {
                 condition
@@ -2194,6 +2836,11 @@ impl Interpreter<'_> {
                 after_loop = join_paths(after_loop, Some(iteration.clone()));
             }
             if until == Some(true) {
+                break;
+            }
+            if pass == 0 && body_unchanged {
+                self.limited = true;
+                after_loop = join_paths(after_loop, Some(iteration.clone()));
                 break;
             }
             if pass == 1 {
@@ -2416,7 +3063,7 @@ impl Interpreter<'_> {
                 state.declassify(id);
             }
             value.state = ValueState::Clean;
-            value.chain.clear();
+            value.chain = None;
             value.omitted_steps = 0;
             state.assign(path.to_owned(), value);
             return;
@@ -2438,7 +3085,7 @@ impl Interpreter<'_> {
             state.declassify(id);
         }
         value.state = ValueState::Clean;
-        value.chain.clear();
+        value.chain = None;
         value.omitted_steps = 0;
         state.write_field(owner_id, key, value, false);
     }
@@ -2458,7 +3105,7 @@ impl Interpreter<'_> {
         let target = self.assignment_target(arg, state);
         let value = match &target {
             AssignmentTarget::Name(name) => state.read(name),
-            AssignmentTarget::Field(ids, key) if ids.len() == 1 => {
+            AssignmentTarget::Field(ids, key) if ids.len() == 1 && !ids.is_summary() => {
                 ids.first().and_then(|id| state.object_field(*id, key))
             }
             _ => None,
@@ -2470,7 +3117,7 @@ impl Interpreter<'_> {
             state.declassify(id);
         }
         value.state = ValueState::Clean;
-        value.chain.clear();
+        value.chain = None;
         value.omitted_steps = 0;
         match target {
             AssignmentTarget::Name(name) => state.assign(name, value),
@@ -2542,6 +3189,13 @@ impl Interpreter<'_> {
                 let location = self.location(expr);
                 let (owner, key) = self.index_operands(index, state);
                 let field = state.field(&owner, &key);
+                if owner.objects.is_summary() {
+                    self.limited = true;
+                    return field
+                        .unwrap_or_default()
+                        .join(self.boundary(&location, "aliased object set"))
+                        .join_state(&owner);
+                }
                 if key == FieldKey::Any {
                     return field
                         .unwrap_or_default()
@@ -2549,7 +3203,11 @@ impl Interpreter<'_> {
                         .join_state(&owner);
                 }
                 if let Some(field) = field {
-                    return field.join_state(&owner).step(&location, "read table field");
+                    return self.step_value(
+                        field.join_state(&owner),
+                        &location,
+                        "read table field",
+                    );
                 }
                 if owner.state != ValueState::Clean {
                     return self
@@ -2582,19 +3240,17 @@ impl Interpreter<'_> {
             LuaExpr::ClosureExpr(closure) => self.function(closure.clone(), state, false),
             LuaExpr::TableExpr(table) => {
                 let location = self.location(expr);
-                let id = self.object();
+                let offset = syntax::start(table);
+                let id = self.site_object(offset, 0x1000_0000);
                 let literal = self.programs[self.unit]
                     .tables
                     .borrow_mut()
-                    .entry(syntax::start(table))
+                    .entry(offset)
                     .or_insert_with(|| LiteralTable::compile(table))
                     .clone();
-                if let Some(literal) =
-                    literal.filter(|t| t.steps <= MAX_STEPS.saturating_sub(self.steps))
-                {
-                    state.fields.materialize();
-                    Rc::make_mut(&mut state.fields.pages).insert(id, literal.fields);
-                    self.steps += literal.steps;
+                if let Some(literal) = literal.filter(|t| t.steps <= self.remaining_steps()) {
+                    state.fields.insert_page(id, literal.fields);
+                    self.consume_steps(literal.steps);
                     return Abstract::object(id);
                 }
                 let mut sequence = 0;
@@ -2611,6 +3267,8 @@ impl Interpreter<'_> {
                         };
                         for value in values {
                             sequence += 1;
+                            let value =
+                                self.step_value(value.scalar(), &location, "construct table field");
                             state.fields.insert(
                                 (
                                     id,
@@ -2620,15 +3278,14 @@ impl Interpreter<'_> {
                                         FieldKey::Integer(sequence)
                                     },
                                 ),
-                                value.scalar().step(&location, "construct table field"),
+                                value,
                             );
                         }
                         continue;
                     }
                     let key = self.index_key(field.get_field_key(), state);
-                    let value = self
-                        .value(&expr, state)
-                        .step(&location, "construct table field");
+                    let value = self.value(&expr, state);
+                    let value = self.step_value(value, &location, "construct table field");
                     state.write_field(id, key, value, false);
                 }
                 Abstract::object(id)
@@ -2685,7 +3342,7 @@ impl Interpreter<'_> {
                 if operator == ".." {
                     // Concatenation accepts secrets; the result is secret.
                     let mut joined =
-                        Abstract::derived(&[lhs.clone(), rhs.clone()], &location, "..");
+                        self.derived_value(&[lhs.clone(), rhs.clone()], &location, "..");
                     joined.truthy = Some(true);
                     if let (Some(a), Some(b)) = (&lhs.literal, &rhs.literal) {
                         joined.literal = Some(format!("{a}{b}"));
@@ -2734,7 +3391,7 @@ impl Interpreter<'_> {
             ..Abstract::default()
         }
         .join_state(&value);
-        value.step(location, operator)
+        self.step_value(value, location, operator)
     }
 
     fn write(&mut self, target: &LuaExpr, value: Abstract, state: &mut State, location: &Location) {
@@ -2804,7 +3461,7 @@ impl Interpreter<'_> {
         } else {
             let path = syntax::path(expr);
             let label = path.as_deref().unwrap_or("dynamic target");
-            value.step(location, &format!("assign {label}"))
+            self.step_value(value, location, &format!("assign {label}"))
         };
         match target {
             AssignmentTarget::Name(name) => state.assign(name, value),
@@ -2812,7 +3469,7 @@ impl Interpreter<'_> {
                 if objects.is_empty() && value.state != ValueState::Clean {
                     self.boundary(location, "write through an unresolved object");
                 }
-                let weak = objects.len() > 1;
+                let weak = objects.len() > 1 || objects.is_summary();
                 for &id in objects.iter() {
                     state.write_field(id, key.clone(), value.clone(), weak);
                 }
@@ -2829,6 +3486,27 @@ impl Interpreter<'_> {
         state: &State,
         implicit_self: bool,
     ) -> Abstract {
+        let offset = syntax::start(&closure);
+        let closure_key = if self.in_dispatch {
+            const MAX_CLOSURE_ORDINALS: usize = 8;
+            let ord_entry = self
+                .dispatch_closure_ordinals
+                .entry((self.unit, offset))
+                .or_insert(0);
+            let ordinal = (*ord_entry).min(MAX_CLOSURE_ORDINALS);
+            *ord_entry = ord_entry.saturating_add(1);
+            let key = (self.unit, offset, ordinal);
+            if let Some(&index) = self.dispatch_closures.get(&key) {
+                return Abstract {
+                    callable: Some(index),
+                    truthy: Some(true),
+                    ..Abstract::default()
+                };
+            }
+            Some(key)
+        } else {
+            None
+        };
         let mut params = Vec::new();
         if implicit_self {
             params.push("self".into());
@@ -2851,6 +3529,9 @@ impl Interpreter<'_> {
             variadic,
             captured: state.scopes.clone(),
         }));
+        if let Some(key) = closure_key {
+            self.dispatch_closures.insert(key, index);
+        }
         Abstract {
             callable: Some(index),
             truthy: Some(true),
@@ -2865,12 +3546,19 @@ impl Interpreter<'_> {
         location: &Location,
         state: &mut State,
     ) -> Vec<Abstract> {
-        if self.depth >= MAX_CALL_DEPTH {
+        let recursive_entries = self.call_stack.iter().filter(|&&id| id == index).count();
+        if self.depth >= MAX_CALL_DEPTH || recursive_entries >= MAX_RECURSION {
             self.limited = true;
-            let unknown = self.boundary(location, "call depth limit");
+            let detail = if recursive_entries >= MAX_RECURSION {
+                "recursive call limit"
+            } else {
+                "call depth limit"
+            };
+            let unknown = self.boundary(location, detail);
             return vec![unknown.repeated()];
         }
         let function = Rc::clone(&self.functions[index]);
+        self.call_stack.push(index);
         self.depth += 1;
         let previous_unit = std::mem::replace(&mut self.unit, function.unit);
         let previous_scopes = std::mem::replace(&mut state.scopes, function.captured.clone());
@@ -2888,9 +3576,13 @@ impl Interpreter<'_> {
                 .collect()
         };
         adjust_values(&mut args, count);
-        for (name, value) in function.params.iter().zip(args) {
-            let value = value.step(location, &format!("pass parameter {name}"));
-            state.local(self.object(), name.clone(), value);
+        for (pi, (name, value)) in function.params.iter().zip(args).enumerate() {
+            let value = self.step_value(value, location, &format!("pass parameter {name}"));
+            let id = self.site_object(
+                index.wrapping_mul(64).wrapping_add(pi),
+                self.depth | 0x5000_0000,
+            );
+            state.local(id, name.clone(), value);
         }
         if function.variadic {
             state.varargs = rest;
@@ -2904,6 +3596,7 @@ impl Interpreter<'_> {
         state.varargs = previous_varargs;
         self.unit = previous_unit;
         self.depth -= 1;
+        self.call_stack.pop();
         values
     }
 
@@ -3063,6 +3756,7 @@ impl Interpreter<'_> {
             "table.insert" | "tinsert" if (2..=3).contains(&args.len()) => {
                 let table = &args[0];
                 let value = &args[args.len() - 1];
+                let weak = table.objects.len() > 1 || table.objects.is_summary();
                 for &id in table.objects.iter() {
                     state.write_field(id, FieldKey::ArrayElement, value.clone(), true);
                     if let [_, pos, _] = args {
@@ -3070,7 +3764,7 @@ impl Interpreter<'_> {
                             .integer
                             .filter(|i| *i > 0 && pos.state == ValueState::Clean)
                         {
-                            state.insert_at(id, i, value, table.objects.len() > 1);
+                            state.insert_at(id, i, value, weak);
                         } else {
                             state.permute_array(id);
                         }
@@ -3111,7 +3805,7 @@ impl Interpreter<'_> {
                     })
                 });
                 let info = ObjectInfo { widget, protected };
-                let value = self.widget_object(info);
+                let value = self.site_widget_object(location.byte.unwrap_or(location.line), info);
                 if let Some(global) = literal(1) {
                     state.set_global(global.into(), value.clone());
                 }
@@ -3187,12 +3881,12 @@ impl Interpreter<'_> {
                 .iter()
                 .map(|v| Abstract {
                     open_tail: v.open_tail,
-                    ..Abstract::derived(std::slice::from_ref(v), location, name)
+                    ..self.derived_value(std::slice::from_ref(v), location, name)
                 })
                 .collect(),
             "string.find" | "string.match" | "string.gsub" | "string.gmatch" | "string.split"
             | "strfind" | "strmatch" | "gsub" | "gmatch" | "strsplit" => {
-                vec![Abstract::derived(args, location, &format!("{name} result")); 4]
+                vec![self.derived_value(args, location, &format!("{name} result")); 4]
             }
             "tostring" | "tonumber" | "string.format" | "format" | "string.lower"
             | "string.upper" | "string.sub" | "string.rep" | "string.reverse" | "string.len"
@@ -3202,7 +3896,7 @@ impl Interpreter<'_> {
             | "math.floor" | "math.ceil" | "math.abs" | "math.max" | "math.min" | "math.sqrt"
             | "math.fmod" | "math.modf" | "floor" | "ceil" | "abs" | "max" | "min" | "sqrt"
             | "mod" => {
-                vec![Abstract::derived(args, location, &format!("{name} result"))]
+                vec![self.derived_value(args, location, &format!("{name} result"))]
             }
             "GetTime" | "debugprofilestop" | "type" => {
                 vec![Abstract::default()]
@@ -3248,7 +3942,7 @@ impl Interpreter<'_> {
                 }
                 elements.push(value.clone());
             }
-            if let Some(value) = state.opaque_objects.get(&id) {
+            if let Some(value) = state.opaque_objects.get(id) {
                 elements.push(value.clone());
                 open = true;
             }
@@ -3259,7 +3953,7 @@ impl Interpreter<'_> {
             .unwrap_or_else(Abstract::nil)
             .join_state(table);
         if name == "table.concat" {
-            return vec![Abstract::derived(&[element], location, name)];
+            return vec![self.derived_value(&[element], location, name)];
         }
         let at = |i| {
             state
@@ -3303,19 +3997,21 @@ impl Interpreter<'_> {
                         id,
                         FieldKey::Integer(i),
                         next,
-                        position.is_none() || table.objects.len() > 1,
+                        position.is_none() || table.objects.len() > 1 || table.objects.is_summary(),
                     );
                 }
             }
-            return vec![removed.step(location, name)];
+            return vec![self.step_value(removed, location, name)];
         }
         let start = args.get(1).map_or(Some(1), |v| v.integer);
         let end = args.get(2).map_or((!open).then_some(last), |v| v.integer);
         match (start, end) {
-            (Some(first), Some(last)) if last.saturating_sub(first) < MAX_STEPS as i64 => {
+            (Some(first), Some(last))
+                if last.saturating_sub(first) < self.remaining_steps() as i64 =>
+            {
                 (first..=last).map(at).collect()
             }
-            _ => vec![element.step(location, name).repeated()],
+            _ => vec![self.step_value(element, location, name).repeated()],
         }
     }
 
@@ -3402,7 +4098,7 @@ impl Interpreter<'_> {
         }
         let result =
             record.map(|r| self.api_call(r, args, state, location, receiver.map(|id| (id, info))));
-        self.creation_result(method, args, info.protected)
+        self.creation_result(method, args, info.protected, location)
             .or(result)
             .unwrap_or_else(|| {
                 let inputs = std::iter::once(receiver_value).chain(args);
@@ -3416,6 +4112,7 @@ impl Interpreter<'_> {
         method: &str,
         args: &[Abstract],
         protected: bool,
+        location: &Location,
     ) -> Option<Vec<Abstract>> {
         let widget = match widgets::factory_widget(method)? {
             "Animation" => args
@@ -3425,11 +4122,13 @@ impl Interpreter<'_> {
                 .unwrap_or("Animation"),
             widget => widget,
         };
-        Some(vec![self.widget_object(ObjectInfo {
+        let info = ObjectInfo {
             widget: Some(widget),
             protected: protected
                 && matches!(widget, "FontString" | "Texture" | "Line" | "MaskTexture"),
-        })])
+        };
+        let offset = location.byte.unwrap_or(location.line);
+        Some(vec![self.site_widget_object(offset, info)])
     }
 
     fn mix(
@@ -3445,7 +4144,11 @@ impl Interpreter<'_> {
             };
             (target.clone(), sources)
         } else {
-            (Abstract::object(self.object()), args)
+            let offset = location.byte.unwrap_or(location.line);
+            (
+                Abstract::object(self.site_object(offset, 0x3000_0000)),
+                args,
+            )
         };
         if target.objects.is_empty() {
             return self.dynamic_call(state, location, name, args);
@@ -3453,21 +4156,22 @@ impl Interpreter<'_> {
         for source in sources {
             let snapshot = state.fields.clone();
             for &object in target.objects.iter() {
-                if source.objects.is_empty() && source.state != ValueState::Clean {
+                if (source.objects.is_empty() && source.state != ValueState::Clean)
+                    || source.objects.is_summary()
+                {
                     let unknown = self.boundary(location, "unresolved mixin source");
                     state.opaque_objects.insert(object, unknown);
                 }
                 for &source_id in source.objects.iter() {
-                    let weak = target.objects.len() > 1 || source.objects.len() > 1;
+                    let weak = target.objects.len() > 1
+                        || target.objects.is_summary()
+                        || source.objects.len() > 1
+                        || source.objects.is_summary();
                     for ((_, field), value) in snapshot.object_fields(source_id) {
-                        state.write_field(
-                            object,
-                            field.clone(),
-                            value.clone().step(location, "mix in field"),
-                            weak,
-                        );
+                        let mixed = self.step_value(value.clone(), location, "mix in field");
+                        state.write_field(object, field.clone(), mixed, weak);
                     }
-                    if let Some(opaque) = state.opaque_objects.get(&source_id).cloned() {
+                    if let Some(opaque) = state.opaque_objects.get(source_id).cloned() {
                         state.write_field(object, FieldKey::Any, opaque, true);
                     }
                 }
@@ -3497,13 +4201,16 @@ impl Interpreter<'_> {
             }
         }
         let value = match origin {
-            Some(origin) => Abstract {
-                state: ValueState::Unknown,
-                chain: origin.chain.clone(),
-                omitted_steps: origin.omitted_steps,
-                ..Abstract::default()
-            }
-            .step(location, &detail),
+            Some(origin) => self.step_value(
+                Abstract {
+                    state: ValueState::Unknown,
+                    chain: origin.chain.clone(),
+                    omitted_steps: origin.omitted_steps,
+                    ..Abstract::default()
+                },
+                location,
+                &detail,
+            ),
             None => boundary,
         };
         vec![value.repeated()]
@@ -3571,7 +4278,7 @@ impl Interpreter<'_> {
         let base = self.return_origin(record, args, receiver.map(|(id, _)| id), location);
         if record.returns.is_empty() {
             return (base.state != ValueState::Clean)
-                .then(|| base.step(location, &format!("{} secret return", record.name)))
+                .then(|| self.step_value(base, location, &format!("{} secret return", record.name)))
                 .into_iter()
                 .collect();
         }
@@ -3590,7 +4297,7 @@ impl Interpreter<'_> {
                 } else if active(&slot.security, "SecretValue") || (conditional && !has_predicate) {
                     secret(location, &label)
                 } else {
-                    base.clone().step(location, &label)
+                    self.step_value(base.clone(), location, &label)
                 };
                 self.slot_value(slot, value, state, location, 0)
             })
@@ -3623,7 +4330,8 @@ impl Interpreter<'_> {
                 self.limited = true;
                 return value;
             }
-            let id = self.object();
+            let site_key = location.byte.unwrap_or(location.line);
+            let id = self.site_object(site_key, depth | 0x7000_0000);
             for field in &record.fields {
                 let field_value = if active(&field.security, "NeverSecret") {
                     Abstract::default()
@@ -3632,9 +4340,11 @@ impl Interpreter<'_> {
                 {
                     secret(location, &format!("{ty}.{} secret field", field.name))
                 } else {
-                    value
-                        .clone()
-                        .step(location, &format!("field {ty}.{}", field.name))
+                    self.step_value(
+                        value.clone(),
+                        location,
+                        &format!("field {ty}.{}", field.name),
+                    )
                 };
                 let field_value = self.slot_value(field, field_value, state, location, depth + 1);
                 state
@@ -3648,7 +4358,8 @@ impl Interpreter<'_> {
             value
         };
         if inner.is_some() {
-            let id = self.object();
+            let site_key = location.byte.unwrap_or(location.line);
+            let id = self.site_object(site_key, depth | 0x7100_0000);
             state.fields.insert((id, FieldKey::ArrayElement), item);
             Abstract::object(id)
         } else {
@@ -3992,7 +4703,7 @@ fn secret(location: &Location, label: &str) -> Abstract {
         state: ValueState::Secret,
         ..Abstract::default()
     }
-    .step(location, label)
+    .step_with(location, label, true)
 }
 
 #[cfg(test)]
@@ -4064,33 +4775,34 @@ mod tests {
     }
 
     #[test]
-    fn callback_delta_matches_materialized_branches() {
+    fn persistent_radix_heap_branches_preserve_isolation_and_merge() {
         let mut original = Heap::<FieldKey, 1>::default();
         for i in 0..64 {
             original.insert((1, FieldKey::Integer(i)), Abstract::object(i as usize));
         }
         let mut a = original.clone();
-        let mut b = original;
-        a.edits = Some(BTreeMap::new());
-        b.edits = Some(BTreeMap::new());
+        let mut b = original.clone();
         a.remove((1, FieldKey::Integer(7)));
         b.remove((1, FieldKey::Integer(7)));
         a.insert((1, FieldKey::Integer(12)), Abstract::nil());
         b.insert((3, FieldKey::ArrayElement), Abstract::object(2));
-        let mut expected = a.clone();
-        let mut right = b.clone();
-        expected.materialize();
-        right.materialize();
-        expected.merge(right);
+        // Original snapshot remains unaffected by branch mutations.
+        assert_eq!(
+            original.get((1, FieldKey::Integer(7))),
+            Some(&Abstract::object(7))
+        );
+        assert_eq!(original.get((3, FieldKey::ArrayElement)), None);
+
         a.merge(b);
-        for id in [1, 3] {
-            let fields = |heap: &Heap<FieldKey, 1>| {
-                heap.object_fields(id)
-                    .map(|((_, key), value)| (key.clone(), value.clone()))
-                    .collect::<Vec<_>>()
-            };
-            assert_eq!(fields(&a), fields(&expected));
-        }
+        assert_eq!(a.get((1, FieldKey::Integer(7))), None);
+        assert_eq!(
+            a.get((1, FieldKey::Integer(12))),
+            Some(&Abstract::object(12).join(Abstract::nil()))
+        );
+        assert_eq!(
+            a.get((3, FieldKey::ArrayElement)),
+            Some(&Abstract::object(2).join(Abstract::nil()))
+        );
     }
 
     #[test]
@@ -4263,6 +4975,159 @@ mod tests {
                 .any(|f| f.kind == FindingKind::SecretArgument && f.state == ValueState::Secret),
             "unguarded secret flow must still be caught: {:?}",
             unsafe_report.findings
+        );
+    }
+
+    #[test]
+    fn radix_map_merge_and_same_through_match_reference_across_shift_growth() {
+        let mut base = RadixMap::<Abstract>::default();
+        for i in 0..300usize {
+            base.insert(i, Abstract::object(i + 1));
+        }
+        let mut left = base.clone();
+        let mut right = base.clone();
+        // Cross shift boundaries (256 -> 4096) only on one side.
+        left.insert(500, Abstract::object(501));
+        left.insert(5000, Abstract::object(5001));
+        right.insert(17, Abstract::object(999));
+        right.remove(42);
+
+        assert!(base.same_through(&left, 299, |_, old, new| old == Some(new)));
+        assert!(!base.same_through(&left, 500, |_, old, new| old == Some(new)));
+        assert!(!base.same_through(&right, 299, |_, old, new| old == Some(new)));
+
+        left.merge(
+            right,
+            |l, r| *l = std::mem::take(l).join(r),
+            |v| {
+                if v.join_nil_changes() {
+                    *v = std::mem::take(v).join(Abstract::nil());
+                }
+            },
+        );
+        assert_eq!(
+            left.get(17),
+            Some(&Abstract::object(18).join(Abstract::object(999)))
+        );
+        assert_eq!(
+            left.get(42),
+            Some(&Abstract::object(43).join(Abstract::nil()))
+        );
+        assert_eq!(
+            left.get(500),
+            Some(&Abstract::object(501).join(Abstract::nil()))
+        );
+        assert_eq!(
+            left.get(5000),
+            Some(&Abstract::object(5001).join(Abstract::nil()))
+        );
+        assert_eq!(left.get(100), Some(&Abstract::object(101)));
+    }
+
+    #[test]
+    fn recursive_table_walk_bounds_object_ids_and_preserves_secret_writes() {
+        use crate::api_doc::extract_api;
+        let doc = r#"
+            APIDocumentation:AddDocumentationTable({
+                Name = "Test",
+                Type = "System",
+                Functions = {
+                    { Name = "Source", Type = "Function", SecretReturns = true,
+                      Returns = {{ Name = "v", Type = "string" }} },
+                    { Name = "Sink", Type = "Function", SecretArguments = "NotAllowed",
+                      Arguments = {{ Name = "v", Type = "string" }} },
+                },
+            })
+        "#;
+        let api = extract_api("Api.lua", &Document::new(doc.as_bytes().to_vec()));
+        let mut lua = String::from("local root = {}\n");
+        for i in 1..=40 {
+            lua.push_str(&format!("root[{i}] = {{ child = {{ leaf = 'v{i}' }} }}\n"));
+        }
+        lua.push_str(
+            r#"
+            local function walk(t)
+                for k, v in pairs(t) do
+                    if type(v) == "table" then
+                        walk(v)
+                    else
+                        t[k] = Source()
+                        Sink(t[k])
+                    end
+                end
+            end
+            local f = CreateFrame("Frame")
+            f:RegisterEvent("ADDON_LOADED")
+            f:SetScript("OnEvent", function()
+                walk(root)
+            end)
+            "#,
+        );
+        let t0 = std::time::Instant::now();
+        let report = analyze_flow(
+            &[LuaUnit::file("Walk.lua".into(), lua.into_bytes())],
+            &api.records,
+        );
+        assert!(
+            t0.elapsed().as_secs_f64() < 2.0,
+            "recursive table walk took {:?}",
+            t0.elapsed()
+        );
+        assert!(report.limited);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.kind == FindingKind::SecretArgument && f.state == ValueState::Secret),
+            "secret written through widened summary object must still reach Sink: {:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn dispatch_factory_closures_keep_distinct_captures_in_same_pass() {
+        use crate::api_doc::extract_api;
+        let doc = r#"
+            APIDocumentation:AddDocumentationTable({
+                Name = "Test",
+                Type = "System",
+                Functions = {
+                    { Name = "Source", Type = "Function", SecretReturns = true,
+                      Returns = {{ Name = "v", Type = "string" }} },
+                    { Name = "Sink", Type = "Function", SecretArguments = "NotAllowed",
+                      Arguments = {{ Name = "v", Type = "string" }} },
+                },
+            })
+        "#;
+        let api = extract_api("Api.lua", &Document::new(doc.as_bytes().to_vec()));
+        let lua = r#"
+            local function makeGetter(x)
+                return function() return x end
+            end
+            local f = CreateFrame("Frame")
+            f:RegisterEvent("PLAYER_ENTERING_WORLD")
+            f:SetScript("OnEvent", function()
+                local g1 = makeGetter(Source())
+                local g2 = makeGetter("safe")
+                Sink(g1())
+                Sink(g2())
+            end)
+        "#;
+        let report = analyze_flow(
+            &[LuaUnit::file("Factory.lua".into(), lua.as_bytes().to_vec())],
+            &api.records,
+        );
+        let secret_lines: Vec<_> = report
+            .findings
+            .iter()
+            .filter(|f| f.kind == FindingKind::SecretArgument && f.state == ValueState::Secret)
+            .map(|f| f.location.line)
+            .collect();
+        assert_eq!(
+            secret_lines,
+            vec![10],
+            "g1 must keep Secret capture without being clobbered by g2: {:?}",
+            report.findings
         );
     }
 }
